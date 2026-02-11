@@ -19,8 +19,89 @@ def get_robot_id():
     result = subprocess.run(["cat", "/etc/pf_id"], capture_output=True, text=True, check=True)
     return result.stdout.strip()
 
+def is_robot_v1() -> bool:
+    """로봇 ID 첫 글자가 대문자 'A'이면 V1."""
+    try:
+        robot_id = get_robot_id()
+        return bool(robot_id and len(robot_id) > 0 and robot_id[0] == 'A')
+    except Exception:
+        return False
+
 def restore_ap_mode():
     subprocess.run(["sudo", "nmcli", "con", "up", "Pathfinder-AP"], capture_output=True, timeout=10)
+
+
+# V1일 때만 OLED 사용 (ID 첫 글자 'A')
+_oled = None
+
+def _init_oled_if_v1() -> bool:
+    """V1이면 findee_v1._OLED로 I2C OLED 초기화. 성공 시 True."""
+    global _oled
+    if not is_robot_v1() or _oled is not None:
+        return _oled is not None
+    try:
+        import smbus2
+        from findee_v1 import _OLED
+        bus = smbus2.SMBus(1)
+        _oled = _OLED(bus)
+        _oled.init()
+        return True
+    except Exception:
+        return False
+
+# http://10.0.0.1 QR 코드 21x21 하드코딩 (1=검정, 0=흰색) - 라이브러리 없음
+_QR_10_0_0_1 = (
+    (1,1,1,1,1,1,1,0,0,1,0,0,1,0,1,1,1,1,1,1,1),
+    (1,0,0,0,0,0,1,0,0,1,1,1,0,0,1,0,0,0,0,0,1),
+    (1,0,1,1,1,0,1,0,1,1,0,1,1,0,1,0,1,1,1,0,1),
+    (1,0,1,1,1,0,1,0,0,1,0,1,0,0,1,0,1,1,1,0,1),
+    (1,0,1,1,1,0,1,0,0,0,1,1,0,0,1,0,1,1,1,0,1),
+    (1,0,0,0,0,0,1,0,0,0,0,1,0,0,1,0,0,0,0,0,1),
+    (1,1,1,1,1,1,1,0,1,0,1,0,1,0,1,1,1,1,1,1,1),
+    (0,0,0,0,0,0,0,0,1,1,0,1,1,0,0,0,0,0,0,0,0),
+    (1,1,1,0,1,1,1,1,1,1,1,1,0,1,1,0,0,0,1,0,0),
+    (1,1,0,0,0,0,0,1,0,1,0,1,1,1,0,0,1,0,0,0,1),
+    (1,1,1,1,1,1,1,1,0,0,0,0,1,1,1,0,1,0,1,1,1),
+    (1,1,1,0,0,0,0,0,1,0,0,1,0,1,0,0,1,0,0,1,0),
+    (1,1,1,1,1,0,1,0,1,1,0,0,1,1,0,1,0,1,0,0,0),
+    (0,0,0,0,0,0,0,0,1,0,1,0,1,1,0,1,1,0,0,1,1),
+    (1,1,1,1,1,1,1,0,1,1,1,0,1,0,1,0,1,0,1,1,1),
+    (1,0,0,0,0,0,1,0,1,0,0,1,1,1,0,0,1,0,0,0,1),
+    (1,0,1,1,1,0,1,0,1,0,1,1,0,0,0,1,0,1,0,1,0),
+    (1,0,1,1,1,0,1,0,0,1,0,1,1,0,1,1,1,1,0,1,0),
+    (1,0,1,1,1,0,1,0,1,1,0,0,1,0,0,0,1,0,1,0,1),
+    (1,0,0,0,0,0,1,0,1,0,0,1,0,1,0,1,1,1,0,1,0),
+    (1,1,1,1,1,1,1,0,1,1,1,0,1,1,0,0,0,1,0,1,1),
+)
+
+def _show_qr_on_oled() -> None:
+    """OLED 오른쪽에 QR, 왼쪽에 'Wifi' / 'Setup !' 표시. V1 + OLED 사용 가능할 때만."""
+    if _oled is None and not _init_oled_if_v1():
+        return
+    if _oled is None:
+        return
+    try:
+        W, H = 21, 21
+        scale = 3
+        out_w, out_h = W * scale, H * scale
+        x_off = 128 - out_w
+        y_off = (64 - out_h) // 2
+        _oled.clear(0)
+        for i in range(H):
+            for j in range(W):
+                pixel = _QR_10_0_0_1[i][j]
+                for di in range(scale):
+                    for dj in range(scale):
+                        _oled.draw_pixel(x_off + j * scale + dj, y_off + i * scale + di, pixel)
+        LINE_SPACING = 14
+        FONT_H = 8
+        text_block_h = LINE_SPACING + FONT_H
+        text_y_start = (64 - text_block_h) // 2
+        _oled.draw_text("Wifi", 0, text_y_start)
+        _oled.draw_text("Setup !", 0, text_y_start + LINE_SPACING)
+        _oled.show()
+    except Exception:
+        pass
 
 
 app = Flask(__name__)
@@ -117,6 +198,8 @@ def connect():
 
 
 if __name__ == '__main__':
+    if is_robot_v1():
+        _show_qr_on_oled()
     app.run(host='0.0.0.0', port=5000, debug=False)
 
 

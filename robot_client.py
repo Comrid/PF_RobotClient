@@ -1,7 +1,9 @@
 from __future__ import annotations
 import subprocess
+import struct
 import threading
 from traceback import format_exc
+from enum import IntEnum
 import socketio
 import time
 import asyncio
@@ -12,7 +14,6 @@ from pathlib import Path
 import sys
 import json
 from robot_config import ROBOT_ID, ROBOT_NAME, SERVER_URL, ROBOT_VERSION
-from findee import Findee
 try:
     import psutil
 except ImportError:
@@ -32,6 +33,33 @@ except ImportError:
 
 import cv2
 
+# 로봇 타입: 이름이 'A'로 시작하면 버전1, 아니면 프로토타입
+ROBOT_TYPE_PROTOTYPE = 0x0
+ROBOT_TYPE_V1 = 0x1
+ROBOT_TYPE = ROBOT_TYPE_V1 if (ROBOT_ID and isinstance(ROBOT_ID, str) and len(ROBOT_ID) > 0 and ROBOT_ID[0] == 'A') else ROBOT_TYPE_PROTOTYPE
+
+
+if ROBOT_TYPE == ROBOT_TYPE_V1:
+    from findee_v1 import Findee
+else:
+    from findee import Findee
+
+findee = Findee()
+
+def only_v1(func):
+    """ROBOT_TYPE == ROBOT_TYPE_V1일 때만 실행되는 데코레이터."""
+    def wrapper(*args, **kwargs):
+        if ROBOT_TYPE == ROBOT_TYPE_V1:
+            return func(*args, **kwargs)
+    return wrapper
+
+@only_v1
+def set_oled_status(status: str):
+    findee.set_oled_status(status)
+
+set_oled_status("Booting...")
+time.sleep(0.5)
+
 # 서버 연결 객체
 sio = socketio.Client()
 current_version = Version(ROBOT_VERSION)
@@ -43,6 +71,16 @@ class ThreadManager:
         self.stop_flag: bool = False
 
 session_threads: dict[str, ThreadManager] = {}
+
+def check_stop_flag(session_id: str):
+    """세션별 중지 플래그를 확인하는 데코레이터. exec_code 내부에서 사용."""
+    def decorator(func):
+        def wrapper(*args, **kwargs):
+            if session_id in session_threads and session_threads[session_id].stop_flag:
+                return
+            return func(*args, **kwargs)
+        return wrapper
+    return decorator
 #endregion
 
 #region ctypes 최적화
@@ -62,16 +100,17 @@ def _raise_exception_in_thread(thread: threading.Thread, exc_type=SystemExit) ->
 #endregion
 
 #region Error code
-ERR__WRTC_WORKER = 0x0001
-ERR__WRTC_WORKER_START = 0x0002
-ERR__WRTC_OFFER = 0x0003
-ERR__WRTC_OFFER_QUEUE = 0x0004
-ERR__WRTC_IMAGE_IO = 0x0005
-ERR__IMG_NOT_NUMPY = 0x0006
-ERR__WRTC_TEXT_IO = 0x0007
-ERR__WRTC_CANDIDATE_QUEUE = 0x0008
-ERR__WRTC_CANDIDATE_EXTRACT = 0x0009
-ERR__WRTC_CANDIDATE_HANDLE = 0x0010
+class ErrCode(IntEnum):
+    WRTC_WORKER = 0x0001
+    WRTC_WORKER_START = 0x0002
+    WRTC_OFFER = 0x0003
+    WRTC_OFFER_QUEUE = 0x0004
+    WRTC_IMAGE_IO = 0x0005
+    IMG_NOT_NUMPY = 0x0006
+    WRTC_TEXT_IO = 0x0007
+    WRTC_CANDIDATE_QUEUE = 0x0008
+    WRTC_CANDIDATE_EXTRACT = 0x0009
+    WRTC_CANDIDATE_HANDLE = 0x0010
 #endregion
 
 #region WebRTC 초기화
@@ -95,55 +134,85 @@ Last_Command: dict[str, tuple] = {}  # {"session_id": (x, y)} - signed int8 각�
 #endregion
 
 #region WebRTC 워커 및 초기화
+def _webrtc_parse_offer(d): return (d.get('session_id'), d.get('offer')) if (d.get('session_id') and d.get('offer')) else None
+def _webrtc_parse_candidate(d): return (d.get('session_id'), d.get('candidate')) if (d.get('session_id') and d.get('candidate')) else None
+def _webrtc_parse_send_image(d): return (d.get('session_id'), d.get('image_bytes'), d.get('widget_id')) if (d.get('session_id') and d.get('image_bytes') and d.get('widget_id')) else None
+def _webrtc_parse_send_text(d): return (d.get('session_id'), d.get('text'), d.get('widget_id')) if (d.get('session_id') and d.get('text') and d.get('widget_id')) else None
+def _webrtc_parse_system_info(d): return (d.get('session_id'),) if d.get('session_id') else None
+
 async def webrtc_worker():
     asyncio.set_event_loop(webrtc_loop)
+    # (parser, coro_fn). 런타임에 정의해 순환 참조 방지.
+    task_handlers = {
+        'offer': (_webrtc_parse_offer, handle_webrtc_offer),
+        'candidate': (_webrtc_parse_candidate, handle_webrtc_ice_candidate),
+        'send_image': (_webrtc_parse_send_image, send_image_via_webrtc),
+        'send_text': (_webrtc_parse_send_text, send_text_via_webrtc),
+        'send_system_info': (_webrtc_parse_system_info, send_system_info_via_webrtc),
+    }
 
     while True:
         try:
             task_type, data = await webrtc_task_queue.get()
 
-            if task_type == 'offer':
-                session_id = data.get('session_id'); offer_dict = data.get('offer')
-                if session_id and offer_dict:
-                    asyncio.create_task(handle_webrtc_offer(session_id, offer_dict))
-
-            elif task_type == 'candidate':
-                session_id = data.get('session_id'); candidate_dict = data.get('candidate')
-                if session_id and candidate_dict:
-                    asyncio.create_task(handle_webrtc_ice_candidate(session_id, candidate_dict))
-
-            elif task_type == 'send_image':
-                session_id = data.get('session_id'); image_bytes = data.get('image_bytes'); widget_id = data.get('widget_id')
-                if session_id and image_bytes and widget_id:
-                    asyncio.create_task(send_image_via_webrtc(session_id, image_bytes, widget_id))
-
-            elif task_type == 'send_text':
-                session_id = data.get('session_id'); text = data.get('text'); widget_id = data.get('widget_id')
-                if session_id and text and widget_id:
-                    asyncio.create_task(send_text_via_webrtc_async(session_id, text, widget_id))
-
-            elif task_type == 'send_system_info':
-                session_id = data.get('session_id')
-                if session_id:
-                    asyncio.create_task(send_system_info_via_webrtc(session_id))
-
-            elif task_type == 'shutdown':
+            if task_type == 'shutdown':
+                # WebRTC 세션 정리 (해당 루프에서 실행해 스레드 안전)
+                if webrtc_sessions:
+                    tasks = [s.connection.close() for s in webrtc_sessions.values()]
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    webrtc_sessions.clear()
                 break
 
+            handler = task_handlers.get(task_type)
+            if not handler:
+                continue
+            parse_fn, coro_fn = handler
+            args = parse_fn(data)
+            if args is not None:
+                asyncio.create_task(coro_fn(*args))
+
         except Exception:
-            print(ERR__WRTC_WORKER)
+            print(ErrCode.WRTC_WORKER)
 
 def start_webrtc_loop():
     webrtc_loop.run_until_complete(webrtc_worker())
 #endregion
 
 #region WebRTC 시그널링 (연결 설정)
+async def _apply_queued_ice_candidates(session: WebRTC_Manager, pc: RTCPeerConnection) -> None:
+    """setRemoteDescription 전에 도착한 ICE candidate를 pc에 추가."""
+    if not session.candidate_queue:
+        return
+    for candidate_dict in session.candidate_queue:
+        try:
+            candidate_str = candidate_dict.get('candidate', '')
+            if candidate_str:
+                candidate = create_ice_candidate(
+                    candidate_str,
+                    sdp_mid=candidate_dict.get('sdpMid'),
+                    sdp_m_line_index=candidate_dict.get('sdpMLineIndex')
+                )
+                if candidate:
+                    await pc.addIceCandidate(candidate)
+        except Exception:
+            pass
+    session.candidate_queue = []
+
+async def _create_and_emit_answer(pc: RTCPeerConnection, session_id: str) -> None:
+    """Answer 생성 후 로컬에 설정하고 서버로 전송."""
+    answer = await pc.createAnswer()
+    await pc.setLocalDescription(answer)
+    sio.emit('webrtc_answer', {
+        'answer': {'type': pc.localDescription.type, 'sdp': pc.localDescription.sdp},
+        'session_id': session_id
+    })
+
 @sio.event
 def webrtc_offer(data):
     try:
         webrtc_loop.call_soon_threadsafe(webrtc_task_queue.put_nowait, ('offer', data))
     except Exception:
-        print(ERR__WRTC_OFFER_QUEUE)
+        print(ErrCode.WRTC_OFFER_QUEUE)
 
 async def handle_webrtc_offer(session_id, offer_dict):
     try:
@@ -185,7 +254,6 @@ async def handle_webrtc_offer(session_id, offer_dict):
                     # 바이너리 데이터인 경우 (2바이트 명령: X, Y)
                     if isinstance(message, bytes) and len(message) >= 2:
                         # signed int8로 파싱 (X, Y)
-                        import struct
                         x_value, y_value = struct.unpack('bb', message[:2])
                         Last_Command[session_id] = (x_value, y_value)
                         return
@@ -199,15 +267,9 @@ async def handle_webrtc_offer(session_id, offer_dict):
                         return
 
                     if widget_type == "pid_update":
-                        PID_Wdata[widget_id] = {
-                            "p": float(data.get('p', 0.0)),
-                            "i": float(data.get('i', 0.0)),
-                            "d": float(data.get('d', 0.0))
-                        }
+                        update_pid_data(widget_id, data.get('p', 0.0), data.get('i', 0.0), data.get('d', 0.0))
                     elif widget_type == "slider_update":
-                        values = data.get('values', [])
-                        if isinstance(values, list):
-                            Slider_Wdata[widget_id] = values
+                        update_slider_data(widget_id, data.get('values', []))
                 except json.JSONDecodeError:
                     # JSON이 아닌 경우 무시 (이미지/텍스트 데이터일 수 있음)
                     pass
@@ -251,42 +313,20 @@ async def handle_webrtc_offer(session_id, offer_dict):
         offer = RTCSessionDescription(sdp=offer_dict['sdp'], type=offer_dict['type'])
         await pc.setRemoteDescription(offer)
 
-        # Remote description 설정 완료 플래그 설정
         session = webrtc_sessions[session_id]
         session.remote_description_set = True
 
-        # 큐에 저장된 ICE candidate 처리
-        if session.candidate_queue:
-            for candidate_dict in session.candidate_queue:
-                try:
-                    candidate_str = candidate_dict.get('candidate', '')
-                    if candidate_str:
-                        candidate = create_ice_candidate(
-                            candidate_str,
-                            sdp_mid=candidate_dict.get('sdpMid'),
-                            sdp_m_line_index=candidate_dict.get('sdpMLineIndex')
-                        )
-                        if candidate:
-                            await pc.addIceCandidate(candidate)
-                except Exception:
-                    pass
-            session.candidate_queue = []  # 큐 비우기
-
-        # Answer 생성
-        answer = await pc.createAnswer()
-        await pc.setLocalDescription(answer)
-
-        # Answer 전송
-        sio.emit('webrtc_answer', {'answer': {'type': pc.localDescription.type, 'sdp': pc.localDescription.sdp}, 'session_id': session_id})
+        await _apply_queued_ice_candidates(session, pc)
+        await _create_and_emit_answer(pc, session_id)
     except Exception:
-        print(ERR__WRTC_OFFER)
+        print(ErrCode.WRTC_OFFER)
 
 @sio.event
 def webrtc_ice_candidate(data):
     try:
         webrtc_loop.call_soon_threadsafe(webrtc_task_queue.put_nowait, ('candidate', data))
     except Exception:
-        print(ERR__WRTC_CANDIDATE_QUEUE)
+        print(ErrCode.WRTC_CANDIDATE_QUEUE)
 
 async def handle_webrtc_ice_candidate(session_id, candidate_dict):
     try:
@@ -317,7 +357,7 @@ async def handle_webrtc_ice_candidate(session_id, candidate_dict):
             pass  # 일부 candidate 실패는 정상
 
     except Exception:
-        print(ERR__WRTC_CANDIDATE_HANDLE)
+        print(ErrCode.WRTC_CANDIDATE_HANDLE)
 #endregion
 
 #region WebRTC ICE Candidate 처리
@@ -347,7 +387,7 @@ def extract_and_send_candidates_from_sdp(sdp: str, session_id: str):
         # candidate 수집 완료 신호 전송
         sio.emit('webrtc_ice_candidate', {'candidate': None, 'session_id': session_id})
     except Exception:
-        print(ERR__WRTC_CANDIDATE_EXTRACT)
+        print(ErrCode.WRTC_CANDIDATE_EXTRACT)
 
 def create_ice_candidate(candidate_str, sdp_mid=None, sdp_m_line_index=None):
     """SDP candidate 문자열을 파싱하여 RTCIceCandidate 객체 생성"""
@@ -399,58 +439,42 @@ def create_ice_candidate(candidate_str, sdp_mid=None, sdp_m_line_index=None):
 #endregion
 
 #region WebRTC 데이터 전송
-# WebRTC 데이터 채널을 통해 데이터 전송 (비동기, 바이너리 프로토콜)
+# 바이너리 프로토콜: [타입(1)][widget_id 길이(1)][widget_id(가변)][페이로드(가변)] — 타입 0x01=image, 0x02=text
+def _get_open_data_channel(session_id: str):
+    """세션의 열린 DataChannel 반환, 없거나 닫혀 있으면 None."""
+    session = webrtc_sessions.get(session_id)
+    if not session or not session.data_channel or session.data_channel.readyState != 'open':
+        return None
+    return session.data_channel
+
+def _webrtc_header(type_byte: int, widget_id: str) -> bytes:
+    """위젯 전송용 헤더 바이트 생성."""
+    widget_id_bytes = widget_id.encode('utf-8')
+    return bytes([type_byte, len(widget_id_bytes)]) + widget_id_bytes
+
 async def send_image_via_webrtc(session_id, image_bytes, widget_id):
     try:
-        session = webrtc_sessions.get(session_id)
-        if not session:
+        channel = _get_open_data_channel(session_id)
+        if not channel:
             return
-
-        data_channel = session.data_channel
-        if not data_channel or data_channel.readyState != 'open':
-            return
-
-        # 바이너리 프로토콜: [타입(1)][widget_id 길이(1)][widget_id(가변)][이미지 데이터(가변)]
-        # 타입: 0x01 = image
-        widget_id_bytes = widget_id.encode('utf-8')
-        widget_id_len = len(widget_id_bytes)
-
-        header = bytes([0x01, widget_id_len]) + widget_id_bytes
-        data_channel.send(header + image_bytes)
+        channel.send(_webrtc_header(0x01, widget_id) + image_bytes)
     except Exception:
         pass
 
-async def send_text_via_webrtc_async(session_id, text, widget_id):
+async def send_text_via_webrtc(session_id, text, widget_id):
     try:
-        session = webrtc_sessions.get(session_id)
-        if not session:
+        channel = _get_open_data_channel(session_id)
+        if not channel:
             return
-
-        data_channel = session.data_channel
-        if not data_channel or data_channel.readyState != 'open':
-            return
-
-        # 바이너리 프로토콜: [타입(1)][widget_id 길이(1)][widget_id(가변)][텍스트 데이터(가변)]
-        # 타입: 0x02 = text
-        widget_id_bytes = widget_id.encode('utf-8')
-        widget_id_len = len(widget_id_bytes)
-        text_bytes = text.encode('utf-8')
-
-        header = bytes([0x02, widget_id_len]) + widget_id_bytes
-        data_channel.send(header + text_bytes)
-
+        channel.send(_webrtc_header(0x02, widget_id) + text.encode('utf-8'))
     except Exception:
         pass
 
 async def send_system_info_via_webrtc(session_id):
     """시스템 정보를 WebRTC DataChannel로 전송"""
     try:
-        session = webrtc_sessions.get(session_id)
-        if not session:
-            return
-
-        data_channel = session.data_channel
-        if not data_channel or data_channel.readyState != 'open':
+        channel = _get_open_data_channel(session_id)
+        if not channel:
             return
 
         # 시스템 정보 수집
@@ -479,7 +503,7 @@ async def send_system_info_via_webrtc(session_id):
             'temp': round(temp, 1) if temp else None
         }
 
-        data_channel.send(json.dumps(system_info))
+        channel.send(json.dumps(system_info))
     except Exception:
         pass
 #endregion
@@ -487,31 +511,43 @@ async def send_system_info_via_webrtc(session_id):
 #region SocketIO 이벤트 핸들러 (서버 연결)
 @sio.event
 def connect():
-    print("<서버에 로봇 등록 요청>")
-    print(f"ID              : {ROBOT_ID}")
-    print(f"Name            : {ROBOT_NAME}")
-    print(f"Version         : {ROBOT_VERSION}")
-    print(f"Session ID      : {sio.sid}")
-    print("====================")
     # 로봇 > 서버
+    set_oled_status("Connecting...")
     sio.emit('robot_connected', {'robot_id': ROBOT_ID, 'robot_name': ROBOT_NAME, 'robot_version': ROBOT_VERSION})
 
 @sio.event
 def robot_registered(data):
-    print(f"로봇 등록 성공: {data.get('message')}") if data.get('success') else print(f"로봇 등록 실패: {data.get('error')}")
+    if data.get('success'):
+        set_oled_status("Connected !")
+        time.sleep(1)
+        set_oled_status("")
+    else:
+        set_oled_status(f"Fail:{data.get('error')}")
 
 @sio.event
 def disconnect():
+    set_oled_status("Disconnected...")
     def reconnect_loop():
         while not sio.connected:
             try:
-                threading.Timer(5.0, lambda: sio.connect(SERVER_URL)).start()
+                time.sleep(5)
+                if not sio.connected:
+                    sio.connect(SERVER_URL)
             except Exception:
                 pass
     threading.Thread(target=reconnect_loop, daemon=True).start()
 #endregion
 
 #region 위젯 데이터 접근 함수
+def update_pid_data(widget_id: str, p: float, i: float, d: float) -> None:
+    """PID 위젯 데이터 갱신 (WebRTC/SocketIO 공통)."""
+    PID_Wdata[widget_id] = {"p": float(p), "i": float(i), "d": float(d)}
+
+def update_slider_data(widget_id: str, values: list) -> None:
+    """Slider 위젯 데이터 갱신 (WebRTC/SocketIO 공통)."""
+    if isinstance(values, list):
+        Slider_Wdata[widget_id] = values
+
 def get_pid(widget_id: str) -> tuple[float | None, float | None, float | None]:
     """PID 위젯 데이터 가져오기"""
     data = PID_Wdata.get(widget_id)
@@ -537,67 +573,61 @@ def get_command(session_id: str = None) -> tuple:
             session_id = list(Last_Command.keys())[0]
         else:
             return (0, 0)
-    
+
     # 최신 명령 반환 (없으면 (0, 0))
     return Last_Command.get(session_id, (0, 0))
 #endregion
 
 #region 코드 실행
+def _queue_webrtc_or_emit_socket(session_id: str, widget_id: str, task_type: str, task_payload: dict, sio_event: str, sio_payload: dict, err_code: ErrCode) -> None:
+    """WebRTC DataChannel이 열려 있으면 task_queue에 넣고, 아니면 SocketIO로 전송."""
+    channel = _get_open_data_channel(session_id)
+    if channel:
+        try:
+            webrtc_loop.call_soon_threadsafe(webrtc_task_queue.put_nowait, (task_type, task_payload))
+            return
+        except Exception:
+            print(err_code)
+    sio.emit(sio_event, sio_payload)
+
 def exec_code(code, session_id):
     if session_id in session_threads:
         session_threads[session_id].stop_flag = False
 
-    def check_stop_flag(func):
-        def wrapper(*args, **kwargs):
-            if session_id in session_threads and session_threads[session_id].stop_flag:
-                return
-            return func(*args, **kwargs)
-        return wrapper
+    _check = check_stop_flag(session_id)
 
-    @check_stop_flag
+    @_check
     def realtime_print(*args, **kwargs):
         output = ' '.join(str(arg) for arg in args)
-        if output: sio.emit('robot_stdout', {'session_id': session_id, 'output': output})
+        if output:
+            sio.emit('robot_stdout', {'session_id': session_id, 'output': output})
 
     try:
         #TODO 프레임 스킵
-        @check_stop_flag
+        @_check
         def emit_image(image, widget_id):
             if not hasattr(image, 'shape'):
-                print(ERR__IMG_NOT_NUMPY)
-                raise Exception("ERR__IMG_NOT_NUMPY")
-
+                print(ErrCode.IMG_NOT_NUMPY)
+                raise Exception(str(ErrCode.IMG_NOT_NUMPY))
             ok, buffer = cv2.imencode('.jpg', image, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
-            if not ok: return
+            if not ok:
+                return
             image_bytes = buffer.tobytes()
+            _queue_webrtc_or_emit_socket(
+                session_id, widget_id,
+                'send_image', {'session_id': session_id, 'image_bytes': image_bytes, 'widget_id': widget_id},
+                'robot_emit_image', {'session_id': session_id, 'image_data': image_bytes, 'widget_id': widget_id},
+                ErrCode.WRTC_IMAGE_IO
+            )
 
-            session = webrtc_sessions.get(session_id)
-            data_channel = session.data_channel if session else None
-            if data_channel and data_channel.readyState == 'open':
-                try:
-                    webrtc_loop.call_soon_threadsafe(
-                        webrtc_task_queue.put_nowait,
-                        ('send_image', {'session_id': session_id, 'image_bytes': image_bytes, 'widget_id': widget_id})
-                    )
-                    return
-                except Exception:
-                    print(ERR__WRTC_IMAGE_IO)
-                    sio.emit('robot_emit_image', {'session_id': session_id, 'image_data': image_bytes, 'widget_id': widget_id})
-
-        @check_stop_flag
+        @_check
         def emit_text(text, widget_id):
-            session = webrtc_sessions.get(session_id)
-            data_channel = session.data_channel if session else None
-            if data_channel and data_channel.readyState == 'open':
-                try:
-                    webrtc_loop.call_soon_threadsafe(
-                        webrtc_task_queue.put_nowait,
-                        ('send_text', {'session_id': session_id, 'text': text, 'widget_id': widget_id})
-                    )
-                    return
-                except Exception:
-                    print(ERR__WRTC_TEXT_IO)
-                    sio.emit('robot_emit_text', {'session_id': session_id, 'text': text, 'widget_id': widget_id})
+            _queue_webrtc_or_emit_socket(
+                session_id, widget_id,
+                'send_text', {'session_id': session_id, 'text': text, 'widget_id': widget_id},
+                'robot_emit_text', {'session_id': session_id, 'text': text, 'widget_id': widget_id},
+                ErrCode.WRTC_TEXT_IO
+            )
 
         exec_namespace = {
             'Findee': Findee,
@@ -669,11 +699,7 @@ def pid_update(data):
     try:
         widget_id = data.get('widget_id')
         if widget_id:
-            PID_Wdata[widget_id] = {
-                "p": float(data.get('p', 0.0)),
-                "i": float(data.get('i', 0.0)),
-                "d": float(data.get('d', 0.0))
-            }
+            update_pid_data(widget_id, data.get('p', 0.0), data.get('i', 0.0), data.get('d', 0.0))
     except Exception as e:
         print(f"PID 업데이트 수신 오류: {e}")
 
@@ -682,29 +708,45 @@ def slider_update(data):
     """Slider 업데이트 데이터 수신 (SocketIO fallback)"""
     try:
         widget_id = data.get('widget_id')
-        values = data.get('values', [])
-        if widget_id and isinstance(values, list):
-            Slider_Wdata[widget_id] = values
+        if widget_id:
+            update_slider_data(widget_id, data.get('values', []))
     except Exception as e:
         print(f"Slider 업데이트 수신 오류: {e}")
 #endregion
 
 #region 로봇 업데이트/초기화
-def force_git_pull(ScriptDir):
-    # 로컬 변경사항을 stash로 저장 및 Git pull 실행
-    subprocess.run(['git', 'stash', 'push', '-m', '"Temp"'], capture_output=True, text=True, cwd=str(ScriptDir))
-    subprocess.run(['git', 'pull', 'origin', 'main'], capture_output=True, text=True, cwd=str(ScriptDir))
+def force_git_pull(script_dir: Path) -> None:
+    """로컬 변경사항 stash 후 Git pull."""
+    subprocess.run(['git', 'stash', 'push', '-m', '"Temp"'], capture_output=True, text=True, cwd=str(script_dir))
+    subprocess.run(['git', 'pull', 'origin', 'main'], capture_output=True, text=True, cwd=str(script_dir))
+
+def _restore_robot_config(config_path: Path, robot_id, robot_name) -> None:
+    """robot_config.py에서 ROBOT_ID, ROBOT_NAME만 현재 값으로 복원 (Python으로 직접 수정)."""
+    text = config_path.read_text(encoding='utf-8')
+    lines = text.splitlines()
+    out = []
+    for line in lines:
+        s = line.strip()
+        if s.startswith('ROBOT_ID ='):
+            out.append(f'ROBOT_ID = {repr(robot_id)}')
+        elif s.startswith('ROBOT_NAME ='):
+            out.append(f'ROBOT_NAME = {repr(robot_name)}')
+        else:
+            out.append(line)
+    config_path.write_text('\n'.join(out) + '\n', encoding='utf-8')
 
 @sio.event
 def client_update(data):
     try:
-        ScriptDir = Path(__file__).parent.absolute() # 현재 파일의 디렉토리
-        RobotID, RobotName = ROBOT_ID, ROBOT_NAME # 현재 로봇 설정 저장
-        force_git_pull(ScriptDir) # 강제 Git pull
-        # 로봇 설정 복원
-        subprocess.run(f"sed -i 's/ROBOT_ID = .*/ROBOT_ID = \"{RobotID}\"/' {ScriptDir}/robot_config.py", shell=True, check=True)
-        subprocess.run(f"sed -i 's/ROBOT_NAME = .*/ROBOT_NAME = \"{RobotName}\"/' {ScriptDir}/robot_config.py", shell=True, check=True)
-        # 서비스 재시작
+        if hasattr(findee, 'set_oled_status'):
+            findee.set_oled_status("Updating...")
+        script_dir = Path(__file__).resolve().parent
+        robot_id, robot_name = ROBOT_ID, ROBOT_NAME
+        force_git_pull(script_dir)
+        _restore_robot_config(script_dir / 'robot_config.py', robot_id, robot_name)
+        if hasattr(findee, 'set_oled_status'):
+            findee.set_oled_status("Update Complete!\nRebooting...")
+            time.sleep(1.5)
         subprocess.run(['sudo', 'systemctl', 'restart', 'robot_client.service'], capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
         pass
@@ -713,26 +755,20 @@ def client_update(data):
 
 @sio.event
 def client_reset(data):
-    subprocess.run("echo 'MODE=AP' | sudo tee /etc/pf_env", shell=True, check=True) # /etc/pf_env 파일 수정
-    ScriptDir = Path(__file__).parent.absolute() # 현재 파일의 디렉토리
-    force_git_pull(ScriptDir)
-    subprocess.Popen(["sudo", "reboot"]) # 재부팅
+    subprocess.run(['sudo', 'tee', '/etc/pf_env'], input=b'MODE=AP\n', check=True, capture_output=True)
+    script_dir = Path(__file__).resolve().parent
+    force_git_pull(script_dir)
+    subprocess.Popen(['sudo', 'reboot'])
 #endregion
 
 #region Signal handler
 def signal_handler(signum, frame):
-    if webrtc_sessions:
-        try:
-            async def cleanup_async():
-                tasks = [session.connection.close() for session in webrtc_sessions.values()]
-                await asyncio.gather(*tasks, return_exceptions=True)
-                webrtc_sessions.clear()
-            if webrtc_loop and webrtc_loop.is_running():
-                webrtc_loop.run_until_complete(cleanup_async())
-            else:
-                asyncio.run(cleanup_async())
-        except Exception:
-            pass
+    """종료 시 WebRTC worker에 shutdown 전달 후 SocketIO 연결 끊고 종료."""
+    try:
+        webrtc_loop.call_soon_threadsafe(webrtc_task_queue.put_nowait, ('shutdown', None))
+    except Exception:
+        pass
+    time.sleep(0.5)  # worker가 정리할 시간 허용
     sio.disconnect()
     sys.exit(0)
 #endregion
@@ -740,6 +776,7 @@ def signal_handler(signum, frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal_handler)
     signal.signal(signal.SIGINT, signal_handler)
+    set_oled_status("WebRTC Starting...")
     webrtc_thread = threading.Thread(target=start_webrtc_loop, daemon=True)
     webrtc_thread.start()
     sio.connect(SERVER_URL)
