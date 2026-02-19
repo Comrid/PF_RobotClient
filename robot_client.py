@@ -752,7 +752,7 @@ def client_update(data):
         force_git_pull(script_dir)
         _restore_robot_config(script_dir / 'robot_config.py', robot_id, robot_name)
         findee.set_oled_status("Update Complete!")
-            time.sleep(1.5)
+        time.sleep(1.5)
         subprocess.run(['sudo', 'systemctl', 'restart', 'robot_client.service'], capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
         pass
@@ -766,7 +766,7 @@ def client_reset(data):
     script_dir = Path(__file__).resolve().parent
     force_git_pull(script_dir)
     findee.set_oled_status("Reset Complete!")
-        time.sleep(1.5)
+    time.sleep(1.5)
     subprocess.Popen(['sudo', 'reboot'])
 #endregion
 
