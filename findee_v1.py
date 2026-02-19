@@ -337,32 +337,41 @@ class _OLED:
             time.sleep(0.001)
         self.reset_eyes()
 
-    def launch_animation(self, idx: int):
-        if idx == _Animation.WAKEUP:
-            self.wakeup()
-        elif idx == _Animation.RESET:
-            self.reset_eyes(update=True)
-        elif idx == _Animation.MOVE_RIGHT_BIG:
-            self.move_big_eye(1)
-        elif idx == _Animation.MOVE_LEFT_BIG:
-            self.move_big_eye(-1)
-        elif idx == _Animation.BLINK_LONG:
-            self.blink(12)
-            time.sleep(1.0)
-        elif idx == _Animation.BLINK_SHORT:
-            self.blink(12)
-        elif idx == _Animation.HAPPY:
-            self.happy_eye()
-        elif idx == _Animation.SLEEP:
-            self.sleep()
-        elif idx == _Animation.SACCADE_RANDOM:
-            self.reset_eyes(update=True)
-            for _ in range(20):
-                dx, dy = random.randint(-1, 1), random.randint(-1, 1)
-                self.saccade(dx, dy)
-                time.sleep(0.001)
-                self.saccade(-dx, -dy)
-                time.sleep(0.001)
+    def launch_animation(self, idx: int, block: bool = False):
+        """표정 애니메이션 재생. block=False(기본)이면 백그라운드 스레드에서 재생해 즉시 반환."""
+        def _run():
+            try:
+                if idx == _Animation.WAKEUP:
+                    self.wakeup()
+                elif idx == _Animation.RESET:
+                    self.reset_eyes(update=True)
+                elif idx == _Animation.MOVE_RIGHT_BIG:
+                    self.move_big_eye(1)
+                elif idx == _Animation.MOVE_LEFT_BIG:
+                    self.move_big_eye(-1)
+                elif idx == _Animation.BLINK_LONG:
+                    self.blink(12)
+                    time.sleep(1.0)
+                elif idx == _Animation.BLINK_SHORT:
+                    self.blink(12)
+                elif idx == _Animation.HAPPY:
+                    self.happy_eye()
+                elif idx == _Animation.SLEEP:
+                    self.sleep()
+                elif idx == _Animation.SACCADE_RANDOM:
+                    self.reset_eyes(update=True)
+                    for _ in range(20):
+                        dx, dy = random.randint(-1, 1), random.randint(-1, 1)
+                        self.saccade(dx, dy)
+                        time.sleep(0.001)
+                        self.saccade(-dx, -dy)
+                        time.sleep(0.001)
+            except Exception:
+                pass
+        if block:
+            _run()
+        else:
+            threading.Thread(target=_run, daemon=True).start()
 
 #endregion
 
@@ -657,6 +666,10 @@ class Findee:
         """로봇 코드 실행 중이면 True. OLED 표정은 중단하고 기울기 시 배터리만 표시."""
         self._code_running = running
 
+    def get_oled(self):
+        """블록코딩/사용자 코드에서 OLED·표정 제어용. clear, draw_text, show, launch_animation 등 사용."""
+        return self._oled
+
     def set_oled_status(self, status: str) -> None:
         """OLED 상태 문구 설정. 비어 있으면 표정/배터리 표시, 아니면 해당 문구만 표시 (예: '서버 연결 중', '대기 중')."""
         self._oled_status = (status or "").strip()
@@ -757,8 +770,8 @@ class Findee:
         # DRV8833 Pin (005_Motor_test.py 기준)
         self.AIN1: int = 24  # Right Motor (A) IN1
         self.AIN2: int = 23  # Right Motor (A) IN2
-        self.BIN1: int = 22  # Left Motor (B) IN1
-        self.BIN2: int = 27  # Left Motor (B) IN2
+        self.BIN1: int = 27  # Left Motor (B) IN1
+        self.BIN2: int = 22  # Left Motor (B) IN2
         self.nSLEEP: int = 25  # DRV8833 활성화 (HIGH=활성)
         self.TRIG: int = 5   # Ultrasonic Sensor Trigger
         self.ECHO: int = 6   # Ultrasonic Sensor Echo

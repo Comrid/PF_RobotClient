@@ -61,6 +61,13 @@ class Findee:
 
         atexit.register(self.cleanup)
 
+    # V1 호환 no-op 스텁 (프로토타입에는 OLED/코드실행표시 없음)
+    def set_oled_status(self, status: str) -> None:
+        pass
+
+    def set_code_running(self, running: bool) -> None:
+        pass
+
 #region: init
     @debug_decorator
     def gpio_init(self):

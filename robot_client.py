@@ -13,7 +13,7 @@ import ctypes
 from pathlib import Path
 import sys
 import json
-from robot_config import ROBOT_ID, ROBOT_NAME, SERVER_URL, ROBOT_VERSION
+from robot_config import ROBOT_ID, ROBOT_NAME, SERVER_URL, ROBOT_VERSION, is_v1
 try:
     import psutil
 except ImportError:
@@ -33,31 +33,13 @@ except ImportError:
 
 import cv2
 
-# 로봇 타입: 이름이 'A'로 시작하면 버전1, 아니면 프로토타입
-ROBOT_TYPE_PROTOTYPE = 0x0
-ROBOT_TYPE_V1 = 0x1
-ROBOT_TYPE = ROBOT_TYPE_V1 if (ROBOT_ID and isinstance(ROBOT_ID, str) and len(ROBOT_ID) > 0 and ROBOT_ID[0] == 'A') else ROBOT_TYPE_PROTOTYPE
-
-
-if ROBOT_TYPE == ROBOT_TYPE_V1:
+if is_v1():
     from findee_v1 import Findee
 else:
     from findee import Findee
 
 findee = Findee()
-
-def only_v1(func):
-    """ROBOT_TYPE == ROBOT_TYPE_V1일 때만 실행되는 데코레이터."""
-    def wrapper(*args, **kwargs):
-        if ROBOT_TYPE == ROBOT_TYPE_V1:
-            return func(*args, **kwargs)
-    return wrapper
-
-@only_v1
-def set_oled_status(status: str):
-    findee.set_oled_status(status)
-
-set_oled_status("Booting...")
+findee.set_oled_status("Booting...")
 time.sleep(0.5)
 
 # 서버 연결 객체
@@ -512,21 +494,21 @@ async def send_system_info_via_webrtc(session_id):
 @sio.event
 def connect():
     # 로봇 > 서버
-    set_oled_status("Connecting...")
+    findee.set_oled_status("Connecting...")
     sio.emit('robot_connected', {'robot_id': ROBOT_ID, 'robot_name': ROBOT_NAME, 'robot_version': ROBOT_VERSION})
 
 @sio.event
 def robot_registered(data):
     if data.get('success'):
-        set_oled_status("Connected !")
+        findee.set_oled_status("Connected !")
         time.sleep(1)
-        set_oled_status("")
+        findee.set_oled_status("")
     else:
-        set_oled_status(f"Fail:{data.get('error')}")
+        findee.set_oled_status(f"Fail:{data.get('error')}")
 
 @sio.event
 def disconnect():
-    set_oled_status("Disconnected...")
+    findee.set_oled_status("Disconnected...")
     def reconnect_loop():
         while not sio.connected:
             try:
@@ -594,6 +576,9 @@ def exec_code(code, session_id):
     if session_id in session_threads:
         session_threads[session_id].stop_flag = False
 
+    # OLED/표정: 사용자 코드 실행 중에는 기본 표정 루프 비표시 (화면 깨짐 방지)
+    findee.set_code_running(True)
+
     _check = check_stop_flag(session_id)
 
     @_check
@@ -644,6 +629,7 @@ def exec_code(code, session_id):
         for line in format_exc().splitlines():
             sio.emit('robot_stderr', {'session_id': session_id, 'output': line})
     finally:
+        findee.set_code_running(False)
         # 세션별 정리
         if session_id in session_threads:
             del session_threads[session_id]
@@ -694,6 +680,28 @@ def stop_execution(data):
         sio.emit('robot_stderr', {'session_id': session_id, 'output': f'코드 중지 중 오류: {str(e)}'})
 
 @sio.event
+def request_sensor_data(data):
+    """블록코딩 등에서 초음파/배터리 요청 시 값 전송 (robot_emit_text로 세션에 전달)."""
+    try:
+        session_id = data.get('session_id', '')
+        if not session_id:
+            return
+        dist = findee.get_distance()
+        if dist is None:
+            dist = -1
+        sio.emit('robot_emit_text', {'session_id': session_id, 'text': str(round(float(dist), 1)), 'widget_id': 'ultrasonic'})
+        pct = 0
+        if hasattr(findee, '_battery') and getattr(findee, '_battery', None) and hasattr(findee, '_battery_remaining_pct'):
+            try:
+                v = findee._battery.voltage()
+                pct = findee._battery_remaining_pct(v)
+            except Exception:
+                pass
+        sio.emit('robot_emit_text', {'session_id': session_id, 'text': str(round(pct)), 'widget_id': 'battery'})
+    except Exception as e:
+        print(f"request_sensor_data 오류: {e}")
+
+@sio.event
 def pid_update(data):
     """PID 업데이트 데이터 수신 (SocketIO fallback)"""
     try:
@@ -738,14 +746,12 @@ def _restore_robot_config(config_path: Path, robot_id, robot_name) -> None:
 @sio.event
 def client_update(data):
     try:
-        if hasattr(findee, 'set_oled_status'):
-            findee.set_oled_status("Updating...")
+        findee.set_oled_status("Updating...")
         script_dir = Path(__file__).resolve().parent
         robot_id, robot_name = ROBOT_ID, ROBOT_NAME
         force_git_pull(script_dir)
         _restore_robot_config(script_dir / 'robot_config.py', robot_id, robot_name)
-        if hasattr(findee, 'set_oled_status'):
-            findee.set_oled_status("Update Complete!\nRebooting...")
+        findee.set_oled_status("Update Complete!")
             time.sleep(1.5)
         subprocess.run(['sudo', 'systemctl', 'restart', 'robot_client.service'], capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
@@ -755,9 +761,12 @@ def client_update(data):
 
 @sio.event
 def client_reset(data):
+    findee.set_oled_status("Resetting...")
     subprocess.run(['sudo', 'tee', '/etc/pf_env'], input=b'MODE=AP\n', check=True, capture_output=True)
     script_dir = Path(__file__).resolve().parent
     force_git_pull(script_dir)
+    findee.set_oled_status("Reset Complete!")
+        time.sleep(1.5)
     subprocess.Popen(['sudo', 'reboot'])
 #endregion
 
@@ -776,7 +785,7 @@ def signal_handler(signum, frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal_handler)
     signal.signal(signal.SIGINT, signal_handler)
-    set_oled_status("WebRTC Starting...")
+    findee.set_oled_status("WebRTC Starting...")
     webrtc_thread = threading.Thread(target=start_webrtc_loop, daemon=True)
     webrtc_thread.start()
     sio.connect(SERVER_URL)

@@ -8,6 +8,9 @@ from flask import Flask, render_template, request, jsonify, redirect, url_for
 import subprocess
 import platform
 import time
+import threading
+
+from robot_config import is_v1
 
 def get_default_robot_name():
     # /etc/pf_default_robot_name에서 로봇 이름 읽기
@@ -19,25 +22,24 @@ def get_robot_id():
     result = subprocess.run(["cat", "/etc/pf_id"], capture_output=True, text=True, check=True)
     return result.stdout.strip()
 
-def is_robot_v1() -> bool:
-    """로봇 ID 첫 글자가 대문자 'A'이면 V1."""
-    try:
-        robot_id = get_robot_id()
-        return bool(robot_id and len(robot_id) > 0 and robot_id[0] == 'A')
-    except Exception:
-        return False
-
 def restore_ap_mode():
     subprocess.run(["sudo", "nmcli", "con", "up", "Pathfinder-AP"], capture_output=True, timeout=10)
 
 
 # V1일 때만 OLED 사용 (ID 첫 글자 'A')
 _oled = None
+_oled_scroll_stop = False
+CHAR_WIDTH = 6
+TEXT_AREA_WIDTH = 65
 
 def _init_oled_if_v1() -> bool:
     """V1이면 findee_v1._OLED로 I2C OLED 초기화. 성공 시 True."""
     global _oled
-    if not is_robot_v1() or _oled is not None:
+    try:
+        robot_id = get_robot_id()
+    except Exception:
+        robot_id = None
+    if not is_v1(robot_id) or _oled is not None:
         return _oled is not None
     try:
         import smbus2
@@ -74,32 +76,72 @@ _QR_10_0_0_1 = (
     (1,1,1,1,1,1,1,0,1,1,1,0,1,1,0,0,0,1,0,1,1),
 )
 
+def _draw_qr_and_static_text(oled, line_y_positions, static_lines, scroll_line, scroll_x):
+    """QR + 고정 문구 + 스크롤 문구 한 프레임 그리기. static_lines[2] 자리는 scroll_line으로 그림."""
+    W, H = 21, 21
+    scale = 3
+    out_w, out_h = W * scale, H * scale
+    x_off = 128 - out_w
+    y_off = (64 - out_h) // 2
+    oled.clear(0)
+    for i in range(H):
+        for j in range(W):
+            pixel = _QR_10_0_0_1[i][j]
+            for di in range(scale):
+                for dj in range(scale):
+                    oled.draw_pixel(x_off + j * scale + dj, y_off + i * scale + di, pixel)
+    for i in (0, 1, 3, 4):
+        oled.draw_text(static_lines[i], 0, line_y_positions[i])
+    oled.draw_text(scroll_line, scroll_x, line_y_positions[2])
+    oled.show()
+
+def _oled_scroll_loop() -> None:
+    """전광판: 와이파이 이름이 왼쪽으로 스크롤, 끝나면 1초 대기 후 처음부터."""
+    global _oled_scroll_stop
+    if _oled is None:
+        return
+    try:
+        robot_name = get_default_robot_name()
+    except Exception:
+        robot_name = ""
+    scroll_line = f"PF_Kit_Wifi({robot_name})"
+    total_width = len(scroll_line) * CHAR_WIDTH
+    LINE_SPACING = 10
+    FONT_H = 8
+    num_lines = 6
+    text_block_h = (num_lines - 1) * LINE_SPACING + FONT_H
+    text_y_start = (64 - text_block_h) // 2
+    line_y_positions = [text_y_start + i * LINE_SPACING for i in range(num_lines)]
+    static_lines = [
+        "Wifi Setup!",
+        "Connect:",
+        "",
+        "PW:",
+        "12345678",
+    ]
+    while not _oled_scroll_stop:
+        try:
+            for offset in range(0, total_width + TEXT_AREA_WIDTH + 1, 2):
+                if _oled_scroll_stop or _oled is None:
+                    return
+                scroll_x = TEXT_AREA_WIDTH - total_width - offset
+                _draw_qr_and_static_text(_oled, line_y_positions, static_lines, scroll_line, scroll_x)
+                time.sleep(0.05)
+            time.sleep(1.0)
+        except Exception:
+            pass
+
 def _show_qr_on_oled() -> None:
-    """OLED 오른쪽에 QR, 왼쪽에 'Wifi' / 'Setup !' 표시. V1 + OLED 사용 가능할 때만."""
+    """OLED 오른쪽에 QR, 왼쪽에 문구 표시. 와이파이 이름은 전광판 스크롤. V1 + OLED 사용 가능할 때만."""
+    global _oled_scroll_stop
     if _oled is None and not _init_oled_if_v1():
         return
     if _oled is None:
         return
     try:
-        W, H = 21, 21
-        scale = 3
-        out_w, out_h = W * scale, H * scale
-        x_off = 128 - out_w
-        y_off = (64 - out_h) // 2
-        _oled.clear(0)
-        for i in range(H):
-            for j in range(W):
-                pixel = _QR_10_0_0_1[i][j]
-                for di in range(scale):
-                    for dj in range(scale):
-                        _oled.draw_pixel(x_off + j * scale + dj, y_off + i * scale + di, pixel)
-        LINE_SPACING = 14
-        FONT_H = 8
-        text_block_h = LINE_SPACING + FONT_H
-        text_y_start = (64 - text_block_h) // 2
-        _oled.draw_text("Wifi", 0, text_y_start)
-        _oled.draw_text("Setup !", 0, text_y_start + LINE_SPACING)
-        _oled.show()
+        _oled_scroll_stop = False
+        t = threading.Thread(target=_oled_scroll_loop, daemon=True)
+        t.start()
     except Exception:
         pass
 
@@ -198,7 +240,11 @@ def connect():
 
 
 if __name__ == '__main__':
-    if is_robot_v1():
+    try:
+        _robot_id = get_robot_id()
+    except Exception:
+        _robot_id = None
+    if is_v1(_robot_id):
         _show_qr_on_oled()
     app.run(host='0.0.0.0', port=5000, debug=False)
 
